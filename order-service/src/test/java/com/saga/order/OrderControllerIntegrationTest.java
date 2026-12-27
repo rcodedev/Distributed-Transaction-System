@@ -2,10 +2,15 @@ package com.saga.order;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.saga.events.OrderCreatedEvent;
+import com.saga.events.PaymentFailedEvent;
+import com.saga.events.PaymentSuccessEvent;
 import com.saga.events.SagaTopics;
+import com.saga.order.client.InventoryClient;
 import com.saga.order.domain.Order;
 import com.saga.order.domain.OrderStatus;
 import com.saga.order.dto.CreateOrderRequest;
+import com.saga.order.dto.InventoryClientResponse;
+import com.saga.order.messaging.PaymentOutcomeConsumer;
 import com.saga.order.repository.OrderRepository;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
@@ -25,6 +30,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -53,8 +59,14 @@ class OrderControllerIntegrationTest {
     @Autowired
     private OrderRepository orderRepository;
 
+    @Autowired
+    private PaymentOutcomeConsumer paymentOutcomeConsumer;
+
     @MockitoBean
     private KafkaTemplate<String, OrderCreatedEvent> kafkaTemplate;
+
+    @MockitoBean
+    private InventoryClient inventoryClient;
 
     @BeforeEach
     void setUp() {
@@ -160,5 +172,72 @@ class OrderControllerIntegrationTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.error").value("Bad Request"));
+    }
+
+    @Test
+    void paymentSuccessEventConfirmsOrderAndIgnoresSubsequentFailure() {
+        Order order = orderRepository.save(Order.createPending(
+                "cust-201", "prod-202", 2, new BigDecimal("100.00")
+        ));
+
+        paymentOutcomeConsumer.onPaymentSuccess(new PaymentSuccessEvent(
+                order.getId(), UUID.randomUUID(), new BigDecimal("100.00"), Instant.now()
+        ));
+
+        Order confirmed = orderRepository.findById(order.getId()).orElseThrow();
+        assertThat(confirmed.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(confirmed.getFailureReason()).isNull();
+
+        paymentOutcomeConsumer.onPaymentFailed(new PaymentFailedEvent(
+                order.getId(), "prod-202", 2, new BigDecimal("100.00"), "Late failure", Instant.now()
+        ));
+
+        Order stillConfirmed = orderRepository.findById(order.getId()).orElseThrow();
+        assertThat(stillConfirmed.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(stillConfirmed.getFailureReason()).isNull();
+    }
+
+    @Test
+    void paymentFailedEventCancelsOrderWithReason() {
+        Order order = orderRepository.save(Order.createPending(
+                "cust-202", "prod-laptop", 5, new BigDecimal("15000.00")
+        ));
+
+        paymentOutcomeConsumer.onPaymentFailed(new PaymentFailedEvent(
+                order.getId(), "prod-laptop", 5, new BigDecimal("15000.00"),
+                "Payment declined: amount 15000.00 exceeds simulated limit 10000.00", Instant.now()
+        ));
+
+        Order cancelled = orderRepository.findById(order.getId()).orElseThrow();
+        assertThat(cancelled.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(cancelled.getFailureReason()).contains("15000.00");
+    }
+
+    @Test
+    void checkInventoryReturnsLiveResponseFromFeignClient() throws Exception {
+        UUID inventoryId = UUID.randomUUID();
+        when(inventoryClient.getInventory("prod-202")).thenReturn(new InventoryClientResponse(
+                inventoryId, "prod-202", 42, 8, Instant.now()
+        ));
+
+        mockMvc.perform(get("/orders/inventory/prod-202"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.productId").value("prod-202"))
+                .andExpect(jsonPath("$.availableQuantity").value(42))
+                .andExpect(jsonPath("$.reservedQuantity").value(8))
+                .andExpect(jsonPath("$.degraded").value(false));
+    }
+
+    @Test
+    void checkInventoryTriggersCircuitBreakerFallbackWhenInventoryServiceFails() throws Exception {
+        when(inventoryClient.getInventory("prod-down"))
+                .thenThrow(new RuntimeException("INVENTORY-SERVICE unavailable"));
+
+        mockMvc.perform(get("/orders/inventory/prod-down"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.productId").value("prod-down"))
+                .andExpect(jsonPath("$.degraded").value(true))
+                .andExpect(jsonPath("$.availableQuantity").doesNotExist())
+                .andExpect(jsonPath("$.message").value("Inventory service is temporarily unavailable; please retry later"));
     }
 }

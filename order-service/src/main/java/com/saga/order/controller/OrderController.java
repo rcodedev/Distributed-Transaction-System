@@ -1,7 +1,9 @@
 package com.saga.order.controller;
 
 import com.saga.order.dto.CreateOrderRequest;
+import com.saga.order.dto.InventoryCheckResponse;
 import com.saga.order.dto.OrderResponse;
+import com.saga.order.service.InventoryLookupService;
 import com.saga.order.service.OrderService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -20,9 +22,11 @@ import java.util.UUID;
 public class OrderController {
 
     private final OrderService orderService;
+    private final InventoryLookupService inventoryLookupService;
 
-    public OrderController(OrderService orderService) {
+    public OrderController(OrderService orderService, InventoryLookupService inventoryLookupService) {
         this.orderService = orderService;
+        this.inventoryLookupService = inventoryLookupService;
     }
 
     @PostMapping
@@ -34,5 +38,10 @@ public class OrderController {
     @GetMapping("/{orderId}")
     public ResponseEntity<OrderResponse> getOrder(@PathVariable UUID orderId) {
         return ResponseEntity.ok(orderService.getOrder(orderId));
+    }
+
+    @GetMapping("/inventory/{productId}")
+    public ResponseEntity<InventoryCheckResponse> checkInventory(@PathVariable String productId) {
+        return ResponseEntity.ok(inventoryLookupService.checkInventory(productId));
     }
 }

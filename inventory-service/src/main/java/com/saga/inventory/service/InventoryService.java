@@ -2,6 +2,7 @@ package com.saga.inventory.service;
 
 import com.saga.events.InventoryReservedEvent;
 import com.saga.events.OrderCreatedEvent;
+import com.saga.events.PaymentFailedEvent;
 import com.saga.inventory.domain.InventoryItem;
 import com.saga.inventory.domain.ProcessedEvent;
 import com.saga.inventory.dto.InventoryResponse;
@@ -22,6 +23,7 @@ public class InventoryService {
 
     private static final Logger log = LoggerFactory.getLogger(InventoryService.class);
     private static final String ORDER_CREATED_EVENT_TYPE = "OrderCreatedEvent";
+    private static final String PAYMENT_FAILED_EVENT_TYPE = "PaymentFailedEvent";
 
     private final InventoryRepository inventoryRepository;
     private final ProcessedEventRepository processedEventRepository;
@@ -37,6 +39,10 @@ public class InventoryService {
 
     public static String orderCreatedEventId(OrderCreatedEvent event) {
         return "ORDER_CREATED:" + event.orderId();
+    }
+
+    public static String paymentFailedEventId(PaymentFailedEvent event) {
+        return "PAYMENT_FAILED:" + event.orderId();
     }
 
     @Transactional
@@ -65,6 +71,30 @@ public class InventoryService {
                 now
         );
         inventoryEventPublisher.publishInventoryReserved(reservedEvent);
+        return true;
+    }
+
+    @Transactional
+    public boolean releaseStock(PaymentFailedEvent event) {
+        String eventId = paymentFailedEventId(event);
+        if (processedEventRepository.existsById(eventId)) {
+            log.info("Compensation event {} already processed; ignoring duplicate release", eventId);
+            return false;
+        }
+
+        InventoryItem item = inventoryRepository.findByProductId(event.productId())
+                .orElseThrow(() -> new ProductNotFoundException(event.productId()));
+
+        item.release(event.quantity());
+
+        Instant now = Instant.now();
+        ProcessedEvent processedEvent = new ProcessedEvent(eventId, PAYMENT_FAILED_EVENT_TYPE, event.orderId(), now);
+        processedEventRepository.saveAndFlush(processedEvent);
+        inventoryRepository.save(item);
+
+        log.info("Compensated inventory for orderId={} productId={} releasedQty={} availableQty={} reservedQty={}",
+                event.orderId(), event.productId(), event.quantity(),
+                item.getAvailableQuantity(), item.getReservedQuantity());
         return true;
     }
 

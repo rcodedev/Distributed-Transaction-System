@@ -2,11 +2,13 @@ package com.saga.inventory;
 
 import com.saga.events.InventoryReservedEvent;
 import com.saga.events.OrderCreatedEvent;
+import com.saga.events.PaymentFailedEvent;
 import com.saga.events.SagaTopics;
 import com.saga.inventory.domain.InventoryItem;
 import com.saga.inventory.exception.InsufficientStockException;
 import com.saga.inventory.exception.ProductNotFoundException;
 import com.saga.inventory.messaging.OrderCreatedConsumer;
+import com.saga.inventory.messaging.PaymentFailedConsumer;
 import com.saga.inventory.repository.InventoryRepository;
 import com.saga.inventory.repository.ProcessedEventRepository;
 import com.saga.inventory.service.InventoryService;
@@ -53,6 +55,9 @@ class InventoryServiceIntegrationTest {
 
     @Autowired
     private OrderCreatedConsumer orderCreatedConsumer;
+
+    @Autowired
+    private PaymentFailedConsumer paymentFailedConsumer;
 
     @Autowired
     private InventoryService inventoryService;
@@ -178,5 +183,41 @@ class InventoryServiceIntegrationTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.status").value(404))
                 .andExpect(jsonPath("$.error").value("Not Found"));
+    }
+
+    @Test
+    void paymentFailedEventCompensatesReservedStockIdempotently() {
+        UUID orderId = UUID.randomUUID();
+        orderCreatedConsumer.onOrderCreated(new OrderCreatedEvent(
+                orderId, "cust-1", "prod-202", 6, new BigDecimal("15000.00"), Instant.now()
+        ));
+
+        InventoryItem afterReserve = inventoryRepository.findByProductId("prod-202").orElseThrow();
+        assertThat(afterReserve.getAvailableQuantity()).isEqualTo(44);
+        assertThat(afterReserve.getReservedQuantity()).isEqualTo(6);
+
+        PaymentFailedEvent failedEvent = new PaymentFailedEvent(
+                orderId, "prod-202", 6, new BigDecimal("15000.00"),
+                "Payment declined: exceeds limit", Instant.now()
+        );
+        paymentFailedConsumer.onPaymentFailed(failedEvent);
+        paymentFailedConsumer.onPaymentFailed(failedEvent);
+
+        InventoryItem afterCompensation = inventoryRepository.findByProductId("prod-202").orElseThrow();
+        assertThat(afterCompensation.getAvailableQuantity()).isEqualTo(50);
+        assertThat(afterCompensation.getReservedQuantity()).isZero();
+        assertThat(processedEventRepository.existsById(InventoryService.paymentFailedEventId(failedEvent))).isTrue();
+    }
+
+    @Test
+    void paymentFailedEventForUnknownProductDoesNotRecordProcessedEvent() {
+        PaymentFailedEvent failedEvent = new PaymentFailedEvent(
+                UUID.randomUUID(), "prod-missing", 2, new BigDecimal("200.00"),
+                "Payment declined", Instant.now()
+        );
+
+        assertThatThrownBy(() -> inventoryService.releaseStock(failedEvent))
+                .isInstanceOf(ProductNotFoundException.class);
+        assertThat(processedEventRepository.existsById(InventoryService.paymentFailedEventId(failedEvent))).isFalse();
     }
 }
