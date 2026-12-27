@@ -1,0 +1,25 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:payment_db;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    admin:
+      auto-create: false
+    listener:
+      auto-startup: false
+
+payment:
+  simulation:
+    max-amount: "10000.00"
+
+eureka:
+  client:
+    enabled: false
